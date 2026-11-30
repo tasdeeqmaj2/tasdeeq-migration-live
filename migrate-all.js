@@ -229,6 +229,83 @@ async function fixFatherNames(mapping) {
   }
 }
 
+// ─── PHASE 3b: Fix Worker Names (Unknown → old DB full_name) ─────
+async function fixWorkerNames(mapping) {
+  phase('PHASE 3b: Fix Worker/Form Names (Unknown → old DB)');
+
+  const { rows: oldData } = await oldDb.query(`
+    SELECT uwe.user_id, w.cnic, uwe.full_name
+    FROM user_worker_employment uwe JOIN worker w ON w.id = uwe.worker_id
+    WHERE uwe.full_name IS NOT NULL AND uwe.full_name != ''
+  `);
+  const oldNameMap = {};
+  for (const r of oldData) oldNameMap[`${r.user_id}:${r.cnic}`] = r.full_name;
+
+  // Fix workers.name = 'Unknown'
+  const { rows: unknownWorkers } = await db.query(`
+    SELECT w.id, w.cnic, w."companyId" FROM workers w WHERE w.name = 'Unknown'
+  `);
+  log(`Workers with Unknown name: ${unknownWorkers.length}`);
+
+  const workerUpdates = [];
+  for (const w of unknownWorkers) {
+    const oldUserIds = mapping.companyToOldUsers[w.companyId];
+    if (!oldUserIds) continue;
+    let name = null;
+    for (const uid of oldUserIds) { name = oldNameMap[`${uid}:${w.cnic}`]; if (name) break; }
+    if (name) workerUpdates.push({ id: w.id, name });
+  }
+  log(`Worker names matched: ${workerUpdates.length}`);
+
+  // Fix criminal_verification_forms.fullName = 'Unknown'
+  const { rows: unknownForms } = await db.query(`
+    SELECT cvf.id, vt."companyId", w.cnic
+    FROM criminal_verification_forms cvf
+    JOIN verification_tasks vt ON vt.id = cvf."taskId"
+    JOIN workers w ON w.id = vt."workerId"
+    WHERE cvf."fullName" = 'Unknown'
+  `);
+  log(`Forms with Unknown fullName: ${unknownForms.length}`);
+
+  const formUpdates = [];
+  for (const form of unknownForms) {
+    const oldUserIds = mapping.companyToOldUsers[form.companyId];
+    if (!oldUserIds) continue;
+    let name = null;
+    for (const uid of oldUserIds) { name = oldNameMap[`${uid}:${form.cnic}`]; if (name) break; }
+    if (name) formUpdates.push({ id: form.id, name });
+  }
+  log(`Form fullNames matched: ${formUpdates.length}`);
+
+  if (!DRY_RUN) {
+    for (const u of workerUpdates) {
+      await db.query(`UPDATE workers SET name = $1, "updatedAt" = NOW() WHERE id = $2 AND name = 'Unknown'`, [u.name, u.id]);
+    }
+    log(`Worker names updated: ${workerUpdates.length}`);
+
+    if (formUpdates.length) {
+      await db.query(`CREATE TEMP TABLE _name_fix (id text, fname text)`);
+      for (let i = 0; i < formUpdates.length; i += 5000) {
+        const batch = formUpdates.slice(i, i + 5000);
+        const vals = batch.map((_, j) => `($${j*2+1}, $${j*2+2})`).join(',');
+        await db.query(`INSERT INTO _name_fix (id, fname) VALUES ${vals}`, batch.flatMap(u => [u.id, u.name]));
+      }
+      const { rowCount } = await db.query(`
+        UPDATE criminal_verification_forms cvf
+        SET "fullName" = nf.fname, "updatedAt" = NOW()
+        FROM _name_fix nf WHERE cvf.id = nf.id AND cvf."fullName" = 'Unknown'
+      `);
+      await db.query(`DROP TABLE _name_fix`);
+      log(`Form fullNames updated: ${rowCount}`);
+    }
+
+    // Clear remaining Unknown names
+    const { rowCount: wCleared } = await db.query(`UPDATE workers SET name = '', "updatedAt" = NOW() WHERE name = 'Unknown'`);
+    const { rowCount: fCleared } = await db.query(`UPDATE criminal_verification_forms SET "fullName" = '', "updatedAt" = NOW() WHERE "fullName" = 'Unknown'`);
+    log(`Remaining Unknown worker names cleared: ${wCleared}, form names cleared: ${fCleared}`);
+  }
+}
+
 // ─── PHASE 4: Fix Worker Types ───────────────────────────────────
 async function fixWorkerTypes() {
   phase('PHASE 4: Fix Worker Types (by CNIC)');
@@ -276,6 +353,96 @@ async function fixWorkerTypes() {
       }
     }
     log(`Worker types updated: ${updated}`);
+  }
+}
+
+// ─── PHASE 4b: Deduplicate Workers (same CNIC + same company) ────
+async function deduplicateWorkers() {
+  phase('PHASE 4b: Deduplicate Workers (same CNIC in same company)');
+
+  const { rows: dups } = await db.query(`
+    SELECT cnic, "companyId", COUNT(*)::int as cnt,
+      ARRAY_AGG(id ORDER BY "createdAt") as worker_ids
+    FROM workers
+    WHERE cnic IS NOT NULL
+    GROUP BY cnic, "companyId"
+    HAVING COUNT(*) > 1
+  `);
+  log(`CNIC+company pairs with duplicate workers: ${dups.length}`);
+
+  let totalWorkersDeleted = 0, totalTasksReassigned = 0;
+
+  if (!DRY_RUN) {
+    for (let i = 0; i < dups.length; i++) {
+      const d = dups[i];
+      const keepId = d.worker_ids[0];
+      const deleteIds = d.worker_ids.slice(1);
+
+      // Reassign tasks from duplicate workers to the kept one
+      const ph = deleteIds.map((_, j) => `$${j + 2}`).join(',');
+      const { rowCount } = await db.query(
+        `UPDATE verification_tasks SET "workerId" = $1 WHERE "workerId" IN (${ph})`,
+        [keepId, ...deleteIds]
+      );
+      totalTasksReassigned += rowCount;
+
+      // Delete duplicate workers
+      const { rowCount: deleted } = await db.query(
+        `DELETE FROM workers WHERE id IN (${ph})`,
+        deleteIds
+      );
+      totalWorkersDeleted += deleted;
+
+      if ((i + 1) % 1000 === 0) log(`Progress: ${i + 1}/${dups.length}`);
+    }
+  } else {
+    let totalExtra = 0;
+    for (const d of dups) totalExtra += d.cnt - 1;
+    log(`Would delete ${totalExtra} duplicate workers`);
+  }
+
+  log(`Tasks reassigned: ${totalTasksReassigned}, Workers deleted: ${totalWorkersDeleted}`);
+}
+
+// ─── PHASE 4c: Deduplicate Verification Tasks ───────────────────
+async function deduplicateTasks() {
+  phase('PHASE 4c: Deduplicate Verification Tasks (same worker+company)');
+
+  // For each worker+company pair with multiple tasks, keep the best one:
+  // Priority: non-DRAFT (user-created) over DRAFT (migrated), then COMPLETED > PENDING > ASSIGNED > CANCELLED > DRAFT
+  // The kept task preserves user activity; duplicates (usually DRAFT from migration) are removed
+  const { rows: dups } = await db.query(`
+    SELECT vt."workerId", vt."companyId", COUNT(*)::int as cnt,
+      ARRAY_AGG(vt.id ORDER BY
+        CASE vt.status WHEN 'COMPLETED' THEN 1 WHEN 'PENDING' THEN 2 WHEN 'ASSIGNED' THEN 3 WHEN 'CANCELLED' THEN 4 ELSE 5 END,
+        CASE WHEN vt."invoiceId" IS NOT NULL THEN 0 ELSE 1 END,
+        vt."createdAt"
+      ) as task_ids
+    FROM verification_tasks vt
+    GROUP BY vt."workerId", vt."companyId"
+    HAVING COUNT(*) > 1
+  `);
+  log(`Worker+company pairs with duplicate tasks: ${dups.length}`);
+
+  let totalExtra = 0;
+  for (const d of dups) totalExtra += d.cnt - 1;
+  log(`Extra tasks to remove: ${totalExtra}`);
+
+  if (!DRY_RUN) {
+    let deleted = 0;
+    for (let i = 0; i < dups.length; i++) {
+      const d = dups[i];
+      const deleteIds = d.task_ids.slice(1);
+
+      const ph = deleteIds.map((_, j) => `$${j + 1}`).join(',');
+      await db.query(`DELETE FROM criminal_verification_forms WHERE "taskId" IN (${ph})`, deleteIds);
+      await db.query(`DELETE FROM cplc_verification_reviews WHERE "taskId" IN (${ph})`, deleteIds);
+      const { rowCount } = await db.query(`DELETE FROM verification_tasks WHERE id IN (${ph})`, deleteIds);
+      deleted += rowCount;
+
+      if ((i + 1) % 5000 === 0) log(`Progress: ${i + 1}/${dups.length}`);
+    }
+    log(`Duplicate tasks deleted: ${deleted}`);
   }
 }
 
@@ -595,7 +762,10 @@ async function main() {
   await fixTaskStatuses(mapping);
   await fixAddresses(mapping);
   await fixFatherNames(mapping);
+  await fixWorkerNames(mapping);
   await fixWorkerTypes();
+  await deduplicateWorkers();
+  await deduplicateTasks();
   await mergeCompanies(mapping);
   await removeMigratedUsers();
   await fixVisibility();
@@ -611,7 +781,9 @@ async function main() {
       (SELECT COUNT(*)::int FROM users WHERE email LIKE 'migrated-%@consumer.tasdeeq.app') as migrated_users,
       (SELECT COUNT(*)::int FROM verification_tasks WHERE status = 'DRAFT') as draft_tasks,
       (SELECT COUNT(*)::int FROM criminal_verification_forms WHERE "currentAddress" = 'Unknown') as unknown_addresses,
-      (SELECT COUNT(*)::int FROM criminal_verification_forms WHERE "fatherName" = 'Unknown') as unknown_fathers
+      (SELECT COUNT(*)::int FROM criminal_verification_forms WHERE "fatherName" = 'Unknown') as unknown_fathers,
+      (SELECT COUNT(*)::int FROM workers WHERE name = 'Unknown') as unknown_worker_names,
+      (SELECT COUNT(*)::int FROM criminal_verification_forms WHERE "fullName" = 'Unknown') as unknown_form_names
   `);
   log(`Visible companies: ${stats.visible_companies}`);
   log(`Visible migrated-* companies: ${stats.visible_migrated}`);
@@ -619,6 +791,8 @@ async function main() {
   log(`Remaining DRAFT tasks: ${stats.draft_tasks}`);
   log(`Remaining Unknown addresses: ${stats.unknown_addresses}`);
   log(`Remaining Unknown father names: ${stats.unknown_fathers}`);
+  log(`Remaining Unknown worker names: ${stats.unknown_worker_names}`);
+  log(`Remaining Unknown form fullNames: ${stats.unknown_form_names}`);
 
   // Sample balance check
   const samples = ['admafohsnm2@gmail.com', 'danish.ali@primehr.com.pk'];
