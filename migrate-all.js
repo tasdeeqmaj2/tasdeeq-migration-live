@@ -379,7 +379,7 @@ async function deduplicateWorkers() {
       const deleteIds = d.worker_ids.slice(1);
 
       // Reassign tasks from duplicate workers to the kept one
-      const ph = deleteIds.map((_, j) => `$${j + 2}`).join(',');
+      const ph = deleteIds.map((_, j) => `$${j + 2}::text`).join(',');
       const { rowCount } = await db.query(
         `UPDATE verification_tasks SET "workerId" = $1 WHERE "workerId" IN (${ph})`,
         [keepId, ...deleteIds]
@@ -387,8 +387,9 @@ async function deduplicateWorkers() {
       totalTasksReassigned += rowCount;
 
       // Delete duplicate workers
+      const delPh = deleteIds.map((_, j) => `$${j + 1}::text`).join(',');
       const { rowCount: deleted } = await db.query(
-        `DELETE FROM workers WHERE id IN (${ph})`,
+        `DELETE FROM workers WHERE id IN (${delPh})`,
         deleteIds
       );
       totalWorkersDeleted += deleted;
@@ -434,7 +435,7 @@ async function deduplicateTasks() {
       const d = dups[i];
       const deleteIds = d.task_ids.slice(1);
 
-      const ph = deleteIds.map((_, j) => `$${j + 1}`).join(',');
+      const ph = deleteIds.map((_, j) => `$${j + 1}::text`).join(',');
       await db.query(`DELETE FROM criminal_verification_forms WHERE "taskId" IN (${ph})`, deleteIds);
       await db.query(`DELETE FROM cplc_verification_reviews WHERE "taskId" IN (${ph})`, deleteIds);
       const { rowCount } = await db.query(`DELETE FROM verification_tasks WHERE id IN (${ph})`, deleteIds);
