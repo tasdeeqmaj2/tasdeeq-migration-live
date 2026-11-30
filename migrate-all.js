@@ -436,6 +436,7 @@ async function deduplicateTasks() {
       const deleteIds = d.task_ids.slice(1);
 
       const ph = deleteIds.map((_, j) => `$${j + 1}::text`).join(',');
+      await db.query(`DELETE FROM invoice_items WHERE "taskId" IN (${ph})`, deleteIds);
       await db.query(`DELETE FROM criminal_verification_forms WHERE "taskId" IN (${ph})`, deleteIds);
       await db.query(`DELETE FROM cplc_verification_reviews WHERE "taskId" IN (${ph})`, deleteIds);
       const { rowCount } = await db.query(`DELETE FROM verification_tasks WHERE id IN (${ph})`, deleteIds);
