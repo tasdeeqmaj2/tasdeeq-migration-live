@@ -243,7 +243,7 @@ async function fixWorkerNames(mapping) {
 
   // Fix workers.name = 'Unknown'
   const { rows: unknownWorkers } = await db.query(`
-    SELECT w.id, w.cnic, w."companyId" FROM workers w WHERE w.name = 'Unknown'
+    SELECT w.id, w.cnic, w."companyId" FROM workers w WHERE w.name LIKE 'Unknown%'
   `);
   log(`Workers with Unknown name: ${unknownWorkers.length}`);
 
@@ -263,7 +263,7 @@ async function fixWorkerNames(mapping) {
     FROM criminal_verification_forms cvf
     JOIN verification_tasks vt ON vt.id = cvf."taskId"
     JOIN workers w ON w.id = vt."workerId"
-    WHERE cvf."fullName" = 'Unknown'
+    WHERE cvf."fullName" LIKE 'Unknown%'
   `);
   log(`Forms with Unknown fullName: ${unknownForms.length}`);
 
@@ -279,7 +279,7 @@ async function fixWorkerNames(mapping) {
 
   if (!DRY_RUN) {
     for (const u of workerUpdates) {
-      await db.query(`UPDATE workers SET name = $1, "updatedAt" = NOW() WHERE id = $2 AND name = 'Unknown'`, [u.name, u.id]);
+      await db.query(`UPDATE workers SET name = $1, "updatedAt" = NOW() WHERE id = $2 AND name LIKE 'Unknown%'`, [u.name, u.id]);
     }
     log(`Worker names updated: ${workerUpdates.length}`);
 
@@ -293,15 +293,15 @@ async function fixWorkerNames(mapping) {
       const { rowCount } = await db.query(`
         UPDATE criminal_verification_forms cvf
         SET "fullName" = nf.fname, "updatedAt" = NOW()
-        FROM _name_fix nf WHERE cvf.id = nf.id AND cvf."fullName" = 'Unknown'
+        FROM _name_fix nf WHERE cvf.id = nf.id AND cvf."fullName" LIKE 'Unknown%'
       `);
       await db.query(`DROP TABLE _name_fix`);
       log(`Form fullNames updated: ${rowCount}`);
     }
 
     // Clear remaining Unknown names
-    const { rowCount: wCleared } = await db.query(`UPDATE workers SET name = '', "updatedAt" = NOW() WHERE name = 'Unknown'`);
-    const { rowCount: fCleared } = await db.query(`UPDATE criminal_verification_forms SET "fullName" = '', "updatedAt" = NOW() WHERE "fullName" = 'Unknown'`);
+    const { rowCount: wCleared } = await db.query(`UPDATE workers SET name = '', "updatedAt" = NOW() WHERE name LIKE 'Unknown%'`);
+    const { rowCount: fCleared } = await db.query(`UPDATE criminal_verification_forms SET "fullName" = '', "updatedAt" = NOW() WHERE "fullName" LIKE 'Unknown%'`);
     log(`Remaining Unknown worker names cleared: ${wCleared}, form names cleared: ${fCleared}`);
   }
 }
@@ -784,8 +784,8 @@ async function main() {
       (SELECT COUNT(*)::int FROM verification_tasks WHERE status = 'DRAFT') as draft_tasks,
       (SELECT COUNT(*)::int FROM criminal_verification_forms WHERE "currentAddress" = 'Unknown') as unknown_addresses,
       (SELECT COUNT(*)::int FROM criminal_verification_forms WHERE "fatherName" = 'Unknown') as unknown_fathers,
-      (SELECT COUNT(*)::int FROM workers WHERE name = 'Unknown') as unknown_worker_names,
-      (SELECT COUNT(*)::int FROM criminal_verification_forms WHERE "fullName" = 'Unknown') as unknown_form_names
+      (SELECT COUNT(*)::int FROM workers WHERE name LIKE 'Unknown%') as unknown_worker_names,
+      (SELECT COUNT(*)::int FROM criminal_verification_forms WHERE "fullName" LIKE 'Unknown%') as unknown_form_names
   `);
   log(`Visible companies: ${stats.visible_companies}`);
   log(`Visible migrated-* companies: ${stats.visible_migrated}`);
