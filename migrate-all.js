@@ -229,6 +229,36 @@ async function fixFatherNames(mapping) {
   }
 }
 
+// ─── PHASE 3a2: Fix contactPerson (phone → user name) ────────────
+async function fixContactPerson() {
+  phase('PHASE 3a2: Fix contactPerson (phone number → user name)');
+
+  const { rows: [{ cnt }] } = await db.query(
+    `SELECT COUNT(*)::int as cnt FROM companies WHERE "contactPerson" ~ '^03[0-9]{9,}'`
+  );
+  log(`Companies with phone as contactPerson: ${cnt}`);
+
+  if (!DRY_RUN && cnt > 0) {
+    const { rowCount } = await db.query(`
+      UPDATE companies c
+      SET "contactPerson" = u.name, "updatedAt" = NOW()
+      FROM corporate_users cu
+      JOIN users u ON u.id = cu."userId"
+      WHERE cu."companyId" = c.id
+      AND c."contactPerson" ~ '^03[0-9]{9,}'
+      AND u.name IS NOT NULL AND u.name != ''
+    `);
+    log(`contactPerson fixed: ${rowCount}`);
+
+    // Clear any remaining (no linked user)
+    const { rowCount: cleared } = await db.query(`
+      UPDATE companies SET "contactPerson" = '', "updatedAt" = NOW()
+      WHERE "contactPerson" ~ '^03[0-9]{9,}'
+    `);
+    log(`Remaining phone contactPerson cleared: ${cleared}`);
+  }
+}
+
 // ─── PHASE 3b: Fix Worker Names (Unknown → old DB full_name) ─────
 async function fixWorkerNames(mapping) {
   phase('PHASE 3b: Fix Worker/Form Names (Unknown → old DB)');
@@ -764,6 +794,7 @@ async function main() {
   await fixTaskStatuses(mapping);
   await fixAddresses(mapping);
   await fixFatherNames(mapping);
+  await fixContactPerson();
   await fixWorkerNames(mapping);
   await fixWorkerTypes();
   await deduplicateWorkers();
