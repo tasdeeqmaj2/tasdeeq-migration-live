@@ -797,9 +797,9 @@ async function main() {
   await fixContactPerson();
   await fixWorkerNames(mapping);
   await fixWorkerTypes();
+  await mergeCompanies(mapping);
   await deduplicateWorkers();
   await deduplicateTasks();
-  await mergeCompanies(mapping);
   await removeMigratedUsers();
   await fixVisibility();
   await fixBalances();
